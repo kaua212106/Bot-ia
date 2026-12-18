@@ -93,7 +93,7 @@ MAX_RODADAS = 4            # se a resposta for cortada, continua até N rodadas
 MAX_CORRECOES = 2          # tentativas de autocorreção de sintaxe Python
 
 # Limites para arquivos anexados
-EXTENSOES_PERMITIDAS = (".py", ".txt", ".js", ".ts", ".json", ".html", ".css", ".yml", ".yaml", ".sh")
+EXTENSOES_PERMITIDAS = (".py", ".txt", ".js", ".ts", ".png", ".jpg", ".json", ".html", ".css", ".yml", ".yaml", ".sh")
 MAX_BYTES_ANEXO = 20_000
 MAX_CHARS_ARQUIVO = 6000   # ~150 linhas
 
