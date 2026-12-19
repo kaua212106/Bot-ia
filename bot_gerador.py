@@ -23,7 +23,7 @@
  Ative "Message Content Intent" no Discord Developer Portal.
 
  Instalação:   pip install discord.py requests
- Execução:     DISCORD_TOKEN="seu_token" python bot_gerador_v4.py
+ Execução:     DISCORD_TOKEN="seu_token" python bot_gerador.py
  (Opcional)    DADOS_DIR=/caminho/persistente  -> onde ficam biblioteca e config
 =====================================================================
 """
@@ -41,6 +41,7 @@ import re
 import sys
 import time
 import traceback
+import zipfile
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -54,18 +55,20 @@ from discord.ext import commands
 # Token do Discord: SOMENTE por variável de ambiente
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 
-# Chave do AI Horde (pode ser sobrescrita pela variável AI_HORDE_API_KEY)
-HORDE_API_KEY = os.getenv("AI_HORDE_API_KEY", "aKVVVooo9m6-gb8y3NVleg")
+# Chave do AI Horde (opcional; pode ser sobrescrita por AI_HORDE_API_KEY)
+HORDE_API_KEY = os.getenv("AI_HORDE_API_KEY", "0000000000")  # chave anônima pública do AI Horde
 
 # URLs da API pública do AI Horde
 HORDE_BASE_URL = "https://aihorde.net/api/v2"
 HORDE_SUBMIT_URL = f"{HORDE_BASE_URL}/generate/text/async"
 HORDE_STATUS_URL = f"{HORDE_BASE_URL}/generate/text/status/"  # + id
 HORDE_MODELS_URL = f"{HORDE_BASE_URL}/status/models?type=text"
+HORDE_INTERROGATE_URL = f"{HORDE_BASE_URL}/interrogate/async"
+HORDE_INTERROGATE_STATUS_URL = f"{HORDE_BASE_URL}/interrogate/status/"
 
 HORDE_HEADERS = {
     "apikey": HORDE_API_KEY,
-    "Client-Agent": "discord-bot-generator:4.0:anonymous",
+    "Client-Agent": "discord-bot-generator:5.0:anonymous",
     "Content-Type": "application/json",
 }
 
@@ -93,9 +96,10 @@ MAX_RODADAS = 4            # se a resposta for cortada, continua até N rodadas
 MAX_CORRECOES = 2          # tentativas de autocorreção de sintaxe Python
 
 # Limites para arquivos anexados
-EXTENSOES_PERMITIDAS = (".py", ".txt", ".js", ".ts", ".png", ".jpg", ".json", ".html", ".css", ".yml", ".yaml", ".sh")
-MAX_BYTES_ANEXO = 20_000
-MAX_CHARS_ARQUIVO = 6000   # ~150 linhas
+EXTENSOES_PERMITIDAS = (".py", ".txt", ".md", ".js", ".ts", ".tsx", ".jsx", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".json", ".html", ".css", ".yml", ".yaml", ".sh", ".xml", ".toml", ".ini", ".csv", ".sql", ".log", ".java", ".php", ".go", ".rs")
+MAX_BYTES_ANEXO = 8 * 1024 * 1024  # 8 MB para arquivos de texto/código
+MAX_BYTES_IMAGEM = 5 * 1024 * 1024  # limite de imagem aceito pelo AI Horde
+MAX_CHARS_ARQUIVO = 12000   # limite compatível com o contexto dos modelos
 
 # Tempos (segundos)
 POLL_INTERVAL = 4
@@ -110,12 +114,18 @@ DADOS_DIR = os.getenv("DADOS_DIR", "dados")
 BIBLIOTECA_DIR = os.path.join(DADOS_DIR, "biblioteca")
 INDICE_PATH = os.path.join(DADOS_DIR, "indice.json")
 CONFIG_PATH = os.path.join(DADOS_DIR, "config.json")
+PROJETOS_PATH = os.path.join(DADOS_DIR, "projetos.json")
+TAREFAS_PATH = os.path.join(DADOS_DIR, "tarefas.json")
+BACKUP_DIR = os.path.join(DADOS_DIR, "backups")
+BACKUP_INTERVAL = 24 * 60 * 60
 
 # Linguagem usada na cerca de código, por extensão
 LINGUAGENS = {
     ".py": "python", ".js": "javascript", ".ts": "typescript", ".json": "json",
     ".html": "html", ".css": "css", ".yml": "yaml", ".yaml": "yaml",
-    ".sh": "bash", ".txt": "",
+    ".sh": "bash", ".txt": "", ".md": "markdown", ".xml": "xml",
+    ".toml": "toml", ".ini": "ini", ".csv": "csv", ".sql": "sql",
+    ".log": "text", ".java": "java", ".php": "php", ".go": "go", ".rs": "rust",
 }
 
 # Etapas mostradas ao usuário
@@ -204,6 +214,7 @@ lock_indice = asyncio.Lock()         # protege o índice da biblioteca
 tarefas_em_segundo_plano: set = set()  # evita que tarefas sejam coletadas pelo GC
 _ultimo_id_mem = 0                   # último ID usado (reserva se o disco falhar)
 modelo_fixo = None                   # modelo escolhido com !modelo (None = automático)
+_backup_task = None
 
 
 # ---------------------------------------------------------------
@@ -274,6 +285,8 @@ async def salvar_na_biblioteca(tipo: str, nome: str, conteudo: bytes, pedido: st
             "id": novo_id, "tipo": tipo, "nome": nome, "arquivo": arquivo,
             "pedido": pedido[:300], "modelo": modelo, "usuario": str(autor),
             "data": datetime.now().strftime("%d/%m/%Y %H:%M"),
+            "categoria": ("python" if nome.lower().endswith(".py") else "documentacao" if nome.lower().endswith((".md", ".txt")) else "web" if nome.lower().lower().endswith((".html", ".css", ".js", ".ts")) else "outros"),
+            "tamanho_bytes": len(conteudo),
         }
         try:
             os.makedirs(BIBLIOTECA_DIR, exist_ok=True)
@@ -504,14 +517,20 @@ def gerar_requirements(codigo: str) -> tuple[list[str], list[str]]:
     return sorted({MAPA_PACOTES.get(n, n) for n in pacotes}, key=str.lower), sorted(std)
 
 
+def eh_imagem(anexo: discord.Attachment) -> bool:
+    """Identifica imagens aceitas como referência visual."""
+    return os.path.splitext(anexo.filename)[1].lower() in (".png", ".jpg", ".jpeg", ".webp", ".gif")
+
+
 def validar_anexo(anexo: discord.Attachment):
-    """Devolve uma mensagem de erro se o anexo não for aceito, ou None se estiver OK."""
+    """Valida extensão e tamanho sem confundir imagem com arquivo de texto."""
     ext = os.path.splitext(anexo.filename)[1].lower()
     if ext not in EXTENSOES_PERMITIDAS:
-        return (f"📎 Não aceito arquivos `{ext or 'sem extensão'}`. "
+        return (f"📎 Formato `{ext or 'sem extensão'}` não aceito. "
                 f"Formatos aceitos: {', '.join(EXTENSOES_PERMITIDAS)}")
-    if anexo.size > MAX_BYTES_ANEXO:
-        return f"📎 Arquivo grande demais ({anexo.size} bytes). Limite: {MAX_BYTES_ANEXO} bytes."
+    limite = MAX_BYTES_IMAGEM if eh_imagem(anexo) else MAX_BYTES_ANEXO
+    if anexo.size > limite:
+        return f"📎 Arquivo grande demais ({anexo.size / 1024 / 1024:.2f} MB). Limite para este tipo: {limite / 1024 / 1024:.0f} MB."
     return None
 
 
@@ -532,6 +551,60 @@ async def preparar_origem(anexo: discord.Attachment) -> Origem:
 # ---------------------------------------------------------------
 # 8) FUNÇÕES DE REDE (requests é bloqueante -> rodam em thread)
 # ---------------------------------------------------------------
+def _horde_interrogar_imagem(bruto: bytes, mime: str) -> str:
+    """Envia imagem ao Image Alchemy do Horde e devolve uma legenda textual."""
+    import base64
+    mime = "image/jpeg"
+    encoded = base64.b64encode(bruto).decode("ascii")
+    payload = {"source_image": encoded, "forms": ["caption"]}
+    try:
+        resp = requests.post(HORDE_INTERROGATE_URL, json=payload, headers=HORDE_HEADERS, timeout=HTTP_TIMEOUT)
+    except requests.RequestException as e:
+        raise HordeError(f"Não consegui enviar a imagem para análise: {e}")
+    if resp.status_code not in (200, 202):
+        raise HordeError(f"O AI Horde recusou a imagem ({_mensagem_erro_http(resp)}).")
+    try:
+        job_id = resp.json().get("id")
+    except ValueError:
+        job_id = None
+    if not job_id:
+        raise HordeError("O AI Horde não retornou o identificador da análise da imagem.")
+    inicio = time.monotonic()
+    while time.monotonic() - inicio < MAX_WAIT_SECONDS:
+        try:
+            status = requests.get(HORDE_INTERROGATE_STATUS_URL + job_id, headers=HORDE_HEADERS, timeout=HTTP_TIMEOUT)
+        except requests.RequestException as e:
+            raise HordeError(f"Falha ao consultar a análise da imagem: {e}")
+        if status.status_code != 200:
+            raise HordeError(f"Erro ao consultar análise da imagem ({_mensagem_erro_http(status)}).")
+        try:
+            dados = status.json()
+        except ValueError:
+            raise HordeError("Resposta inválida ao analisar a imagem.")
+        if dados.get("faulted"):
+            raise HordeError("A análise visual falhou no AI Horde. Tente uma imagem JPG ou PNG menor.")
+        if dados.get("done"):
+            forms = dados.get("forms") or []
+            textos = [str(x.get("result", "")).strip() for x in forms if x.get("result")]
+            if textos:
+                return "\n".join(textos)
+            raise HordeError("A análise terminou, mas não retornou uma descrição da imagem.")
+        time.sleep(3)
+    raise HordeError("A análise da imagem excedeu o tempo limite. Tente novamente.")
+
+
+async def analisar_imagem(anexo: discord.Attachment) -> str:
+    """Baixa e descreve uma imagem usando a função de interrogatório do AI Horde."""
+    bruto = await anexo.read()
+    if not bruto:
+        raise HordeError("A imagem anexada está vazia.")
+    ext = os.path.splitext(anexo.filename)[1].lower()
+    mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+            ".webp": "image/webp", ".gif": "image/gif"}.get(ext, "image/jpeg")
+    # O endpoint aceita base64 simples; o MIME é mantido para validações futuras.
+    return await asyncio.to_thread(_horde_interrogar_imagem, bruto, mime)
+
+
 def _mensagem_erro_http(resp: requests.Response) -> str:
     try:
         corpo = resp.json()
@@ -948,6 +1021,11 @@ async def processar(ref: discord.Message, autor, tarefa: str, pedido: str,
             linguagem = LINGUAGENS.get(extensao, "")
 
         if tarefa == "criar":
+            if anexo is not None and eh_imagem(anexo):
+                await prog.atualizar(etapa=1, percentual=12, forcar=True,
+                                     detalhe="🖼️ Analisando a imagem de referência...")
+                descricao_visual = await analisar_imagem(anexo)
+                pedido = (pedido + "\n\nREFERÊNCIA VISUAL (descrição automática da imagem anexada):\n" + descricao_visual).strip()
             prompt = montar_prompt_criar(pedido)
         elif tarefa == "editar":
             prompt = montar_prompt_editar(pedido, origem.nome, origem.conteudo, linguagem)
@@ -1122,8 +1200,11 @@ bot = commands.Bot(command_prefix=PREFIXO, intents=intents, help_command=None)
 
 @bot.event
 async def on_ready():
+    global _backup_task
     carregar_config()
     await sincronizar_ids()
+    if _backup_task is None or _backup_task.done():
+        _backup_task = asyncio.create_task(rotina_backup_automatico())
     log.info("Bot online como %s (ID: %s) | modelo fixo: %s", bot.user, bot.user.id, modelo_fixo or "automático")
 
 
@@ -1162,11 +1243,13 @@ async def on_message(message: discord.Message):
             await message.reply(erro, mention_author=False)
             return
         if len(pedido) < 5:
-            await message.reply("✍️ Escreva na mensagem o que quer **adicionar, remover ou corrigir** "
-                                "no arquivo (ou use `!revisar`, `!explicar`, `!documentar`).",
+            await message.reply("✍️ Escreva o que deseja criar ou alterar usando o anexo como referência.",
                                 mention_author=False)
             return
-        await iniciar(message, message.author, "editar", pedido, anexo=anexo)
+        if eh_imagem(anexo):
+            await iniciar(message, message.author, "criar", pedido, anexo=anexo)
+        else:
+            await iniciar(message, message.author, "editar", pedido, anexo=anexo)
     else:
         if len(pedido) < 5:
             await message.reply("✍️ Descreva o bot que quer criar (mínimo de 5 caracteres), "
@@ -1210,6 +1293,9 @@ async def comando_ia(ctx: commands.Context, tarefa: str, nota: str) -> None:
     if erro:
         await ctx.reply(erro, mention_author=False)
         return
+    if eh_imagem(anexo):
+        await ctx.reply("🖼️ Para usar uma imagem como referência, envie-a diretamente no canal #criar-bot com a descrição do que deseja criar. Os comandos de revisão/explicação/documentação precisam de um arquivo de texto ou código.", mention_author=False)
+        return
     await iniciar(ctx.message, ctx.author, tarefa, nota, anexo=anexo)
 
 
@@ -1242,7 +1328,7 @@ async def cmd_requirements(ctx):
     if not anexo.filename.lower().endswith(".py"):
         await ctx.reply("📎 Preciso de um arquivo `.py`.", mention_author=False)
         return
-    if anexo.size > MAX_BYTES_ANEXO * 5:
+    if anexo.size > 20 * 1024 * 1024:
         await ctx.reply("📎 Arquivo grande demais.", mention_author=False)
         return
     codigo = (await anexo.read()).decode("utf-8", errors="replace")
@@ -1336,12 +1422,16 @@ async def cmd_modelo(ctx, *, nome: str = ""):
 
 TEXTO_AJUDA = (
     "📖 **Como usar**\n"
-    f"• **#{CANAL_CRIAR}**: texto = cria um bot · texto + arquivo anexado = ajusta o arquivo\n"
+    f"• **#{CANAL_CRIAR}**: texto = cria um bot · texto + código = ajusta · texto + imagem = usa como referência\n"
     f"• `{PREFIXO}revisar` · `{PREFIXO}explicar` · `{PREFIXO}documentar` (com arquivo anexado, no #{CANAL_CRIAR})\n"
     f"• `{PREFIXO}requirements` (anexe um .py) · `{PREFIXO}biblioteca [busca]` · `{PREFIXO}baixar <id>`\n"
     f"• `{PREFIXO}modelo` (lista) · `{PREFIXO}modelo <nome>` (fixa) · `{PREFIXO}modelo auto`\n"
     f"• `{PREFIXO}configurar-servidor` (administrador): cria categorias, canais e cargos\n"
+    "• `!status` (painel) · `!projeto criar/listar/remover` · `!tarefa add/listar/concluir/remover`\n"
+    "• `!backup` (backup ZIP) · `!auditar` (anexe um .py para auditoria estática)\n"
     "• Botões na resposta: 🔄 gerar de novo · ✏️ ajustar · 📦 salvar\n"
+    "🖼️ Imagens PNG/JPG/WEBP/GIF podem ser usadas como referência visual (análise via AI Horde).\n"
+    "📎 Limites do bot: até 8 MB para arquivos e 5 MB para imagens; o limite do Discord também se aplica.\n"
     "🛡️ Se alguém colar um token do Discord, a mensagem é apagada automaticamente."
 )
 
@@ -1413,13 +1503,235 @@ async def cmd_configurar(ctx):
 
 
 # ---------------------------------------------------------------
-# 15) INICIALIZAÇÃO
+# 15) GESTÃO DE PROJETOS, TAREFAS, BACKUPS E AUDITORIA
+# ---------------------------------------------------------------
+def _carregar_lista(caminho: str) -> list:
+    dados = _ler_json(caminho, [])
+    return dados if isinstance(dados, list) else []
+
+
+def _salvar_lista(caminho: str, dados: list) -> None:
+    os.makedirs(DADOS_DIR, exist_ok=True)
+    _gravar_json(caminho, dados)
+
+
+def _texto_seguro(valor: str, limite: int = 120) -> str:
+    return re.sub(r"\s+", " ", valor).strip()[:limite]
+
+
+def criar_backup() -> str:
+    """Cria um backup ZIP consistente dos dados persistentes do bot."""
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    nome = f"backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
+    destino = os.path.join(BACKUP_DIR, nome)
+    with zipfile.ZipFile(destino, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for base, dirs, files in os.walk(DADOS_DIR):
+            dirs[:] = [d for d in dirs if os.path.abspath(os.path.join(base, d)) != os.path.abspath(BACKUP_DIR)]
+            for arquivo in files:
+                caminho = os.path.join(base, arquivo)
+                if os.path.abspath(caminho) == os.path.abspath(destino) or arquivo.endswith('.tmp'):
+                    continue
+                zf.write(caminho, os.path.relpath(caminho, DADOS_DIR))
+    # Retém os 10 backups mais recentes para evitar crescimento ilimitado.
+    backups = sorted((os.path.join(BACKUP_DIR, f) for f in os.listdir(BACKUP_DIR) if f.endswith('.zip')), key=os.path.getmtime)
+    for antigo in backups[:-10]:
+        try:
+            os.remove(antigo)
+        except OSError:
+            log.warning("Não foi possível remover backup antigo: %s", antigo)
+    return destino
+
+
+async def rotina_backup_automatico():
+    """Gera backup diário sem bloquear o loop do Discord."""
+    await bot.wait_until_ready()
+    while not bot.is_closed():
+        try:
+            caminho = await asyncio.to_thread(criar_backup)
+            log.info("Backup automático criado: %s", os.path.basename(caminho))
+            for guild in bot.guilds:
+                await log_canal(guild, CANAL_LOGS, f"💾 Backup automático concluído: `{os.path.basename(caminho)}`")
+        except Exception:
+            log.exception("Falha no backup automático")
+        await asyncio.sleep(BACKUP_INTERVAL)
+
+
+@bot.command(name="status", aliases=["painel"])
+@somente_dono()
+async def cmd_status(ctx):
+    """Mostra saúde, latência, uso de armazenamento e estado do gerador."""
+    indice = _ler_json(INDICE_PATH, {"itens": []})
+    itens = indice.get("itens", [])
+    projetos = _carregar_lista(PROJETOS_PATH)
+    tarefas = _carregar_lista(TAREFAS_PATH)
+    bytes_dados = 0
+    if os.path.isdir(DADOS_DIR):
+        for base, _, arquivos in os.walk(DADOS_DIR):
+            for nome in arquivos:
+                try:
+                    bytes_dados += os.path.getsize(os.path.join(base, nome))
+                except OSError:
+                    pass
+    try:
+        modelos_online = await asyncio.to_thread(horde_modelos_online)
+        workers_online = sum(int(m.get("count", 0) or 0) for m in modelos_online)
+        horde = f"🟢 {len(modelos_online)} modelos / {workers_online} workers" if workers_online else "🟠 sem workers detectados"
+    except Exception:
+        horde = "⚪ indisponível no momento"
+    embed = discord.Embed(title="🖥️ Central de Bots · Status", color=discord.Colour.blurple(), timestamp=discord.utils.utcnow())
+    embed.add_field(name="Discord", value=f"🟢 Online\nLatência: `{round(bot.latency * 1000)} ms`", inline=True)
+    embed.add_field(name="IA", value=f"Modelo: `{modelo_fixo or 'automático'}`\nAI Horde: {horde}", inline=True)
+    embed.add_field(name="Biblioteca", value=f"{len(itens)} arquivos\n{bytes_dados / 1024 / 1024:.2f} MB", inline=True)
+    embed.add_field(name="Organização", value=f"📁 {len(projetos)} projetos\n📋 {len([t for t in tarefas if not t.get('concluida')])} tarefas abertas", inline=True)
+    embed.add_field(name="Fila", value=f"{len(usuarios_ativos)} usuário(s) processando\n{len(tarefas_em_segundo_plano)} tarefa(s) em segundo plano", inline=True)
+    embed.set_footer(text="Os backups automáticos são gerados a cada 24 horas; mantenha DADOS_DIR em disco persistente.")
+    await ctx.reply(embed=embed, mention_author=False)
+
+
+@bot.command(name="projeto")
+@somente_dono()
+async def cmd_projeto(ctx, acao: str = "listar", *, nome: str = ""):
+    """Gerencia projetos: !projeto criar <nome> | listar | remover <nome>."""
+    acao = acao.lower()
+    projetos = _carregar_lista(PROJETOS_PATH)
+    if acao in ("listar", "lista"):
+        if not projetos:
+            await ctx.reply("📭 Nenhum projeto cadastrado. Crie com `!projeto criar Nome do projeto`.", mention_author=False)
+            return
+        linhas = [f"`#{p['id']}` **{p['nome']}** · {p.get('criado', '?')}" for p in projetos[-25:]]
+        await ctx.reply("📁 **Projetos cadastrados**\n" + "\n".join(linhas), mention_author=False)
+        return
+    if acao in ("criar", "novo"):
+        nome = _texto_seguro(nome)
+        if len(nome) < 2:
+            await ctx.reply("Informe um nome. Ex.: `!projeto criar Bot de partidas`", mention_author=False)
+            return
+        if any(p['nome'].casefold() == nome.casefold() for p in projetos):
+            await ctx.reply("Já existe um projeto com esse nome.", mention_author=False)
+            return
+        novo_id = max([p.get('id', 0) for p in projetos] + [0]) + 1
+        projetos.append({"id": novo_id, "nome": nome, "criado": datetime.now().strftime("%d/%m/%Y %H:%M"), "guild_id": ctx.guild.id})
+        _salvar_lista(PROJETOS_PATH, projetos)
+        await ctx.reply(f"✅ Projeto **{nome}** criado com ID `#{novo_id}`.", mention_author=False)
+        return
+    if acao in ("remover", "excluir"):
+        alvo = nome.strip()
+        projeto = next((p for p in projetos if str(p.get('id')) == alvo or p['nome'].casefold() == alvo.casefold()), None)
+        if not projeto:
+            await ctx.reply("Projeto não encontrado. Use `!projeto listar`.", mention_author=False)
+            return
+        projetos.remove(projeto)
+        _salvar_lista(PROJETOS_PATH, projetos)
+        await ctx.reply(f"🗑️ Projeto **{projeto['nome']}** removido. As tarefas não foram apagadas.", mention_author=False)
+        return
+    await ctx.reply("Uso: `!projeto criar <nome>`, `!projeto listar` ou `!projeto remover <nome/ID>`.", mention_author=False)
+
+
+@bot.command(name="tarefa")
+@somente_dono()
+async def cmd_tarefa(ctx, acao: str = "listar", *, descricao: str = ""):
+    """Gerencia tarefas: add <texto> | listar | concluir <id> | remover <id>."""
+    acao = acao.lower()
+    tarefas = _carregar_lista(TAREFAS_PATH)
+    if acao in ("listar", "lista"):
+        if not tarefas:
+            await ctx.reply("📭 Nenhuma tarefa. Adicione com `!tarefa add <descrição>`.", mention_author=False)
+            return
+        linhas = [f"{'✅' if t.get('concluida') else '▫️'} `#{t['id']}` {t['descricao']}" for t in tarefas[-30:]]
+        await ctx.reply("📋 **Quadro de tarefas**\n" + "\n".join(linhas), mention_author=False)
+        return
+    if acao in ("add", "adicionar", "nova"):
+        descricao = _texto_seguro(descricao, 240)
+        if len(descricao) < 3:
+            await ctx.reply("Informe a descrição. Ex.: `!tarefa add Corrigir comando de salas`", mention_author=False)
+            return
+        novo_id = max([t.get('id', 0) for t in tarefas] + [0]) + 1
+        tarefas.append({"id": novo_id, "descricao": descricao, "concluida": False, "criada": datetime.now().isoformat(timespec="minutes"), "autor_id": ctx.author.id})
+        _salvar_lista(TAREFAS_PATH, tarefas)
+        await ctx.reply(f"✅ Tarefa `#{novo_id}` adicionada.", mention_author=False)
+        return
+    if acao in ("concluir", "feito", "done", "remover", "excluir"):
+        try:
+            numero = int(descricao.strip().lstrip('#'))
+        except ValueError:
+            await ctx.reply("Informe o ID numérico da tarefa.", mention_author=False)
+            return
+        tarefa = next((t for t in tarefas if t.get('id') == numero), None)
+        if not tarefa:
+            await ctx.reply("Tarefa não encontrada.", mention_author=False)
+            return
+        if acao in ("remover", "excluir"):
+            tarefas.remove(tarefa)
+            msg = f"🗑️ Tarefa `#{numero}` removida."
+        else:
+            tarefa['concluida'] = True
+            tarefa['concluida_em'] = datetime.now().isoformat(timespec="minutes")
+            msg = f"✅ Tarefa `#{numero}` concluída."
+        _salvar_lista(TAREFAS_PATH, tarefas)
+        await ctx.reply(msg, mention_author=False)
+        return
+    await ctx.reply("Uso: `!tarefa add <texto>`, `!tarefa listar`, `!tarefa concluir <id>` ou `!tarefa remover <id>`.", mention_author=False)
+
+
+@bot.command(name="backup")
+@somente_dono()
+async def cmd_backup(ctx):
+    """Gera e entrega um backup ZIP da biblioteca e configurações."""
+    aviso = await ctx.reply("💾 Preparando backup dos dados...", mention_author=False)
+    try:
+        caminho = await asyncio.to_thread(criar_backup)
+        await aviso.edit(content="✅ Backup pronto. Guarde este arquivo em outro local para ter uma cópia externa.")
+        await ctx.reply(file=discord.File(caminho, filename=os.path.basename(caminho)), mention_author=False)
+    except Exception as e:
+        log.exception("Falha ao gerar backup manual")
+        await aviso.edit(content=f"❌ Não consegui gerar o backup: `{type(e).__name__}`.")
+
+
+@bot.command(name="auditar")
+@somente_dono()
+async def cmd_auditar(ctx):
+    """Faz uma auditoria estática básica de um arquivo Python anexado; nunca executa o arquivo."""
+    anexo = next((a for a in ctx.message.attachments if a.filename.lower().endswith('.py')), None)
+    if anexo is None:
+        await ctx.reply("📎 Anexe um arquivo `.py` junto com `!auditar`.", mention_author=False)
+        return
+    if anexo.size > MAX_BYTES_ANEXO:
+        await ctx.reply("Arquivo acima do limite de auditoria.", mention_author=False)
+        return
+    codigo = (await anexo.read()).decode('utf-8', errors='replace')
+    achados = []
+    try:
+        arvore = ast.parse(codigo)
+    except SyntaxError as e:
+        await ctx.reply(f"❌ Erro de sintaxe na linha {e.lineno}: {e.msg}", mention_author=False)
+        return
+    for no in ast.walk(arvore):
+        if isinstance(no, ast.Call):
+            nome = no.func.id if isinstance(no.func, ast.Name) else (no.func.attr if isinstance(no.func, ast.Attribute) else "")
+            if nome in ("eval", "exec"):
+                achados.append(f"Linha {no.lineno}: uso de `{nome}()` — risco de execução dinâmica.")
+            if nome == "Popen" and any(k.arg == "shell" and isinstance(k.value, ast.Constant) and k.value.value is True for k in no.keywords):
+                achados.append(f"Linha {no.lineno}: subprocess com `shell=True` — revise a entrada recebida.")
+        if isinstance(no, (ast.Assign, ast.AnnAssign)):
+            valor = no.value
+            if isinstance(valor, ast.Constant) and isinstance(valor.value, str) and TOKEN_REGEX.search(valor.value):
+                achados.append(f"Linha {getattr(no, 'lineno', '?')}: possível token escrito diretamente no código.")
+    if not achados:
+        achados.append("Nenhum dos padrões de risco básicos foi encontrado. Isso não garante que o código seja seguro.")
+    resposta = f"🛡️ **Auditoria estática de `{anexo.filename}`**\n" + "\n".join(f"• {x}" for x in achados[:25])
+    await ctx.reply(resposta[:1900], mention_author=False)
+
+
+# ---------------------------------------------------------------
+# 16) INICIALIZAÇÃO
 # ---------------------------------------------------------------
 if __name__ == "__main__":
     if not DISCORD_TOKEN:
         print("❌ Variável de ambiente DISCORD_TOKEN não encontrada.")
         print('   Defina-a antes de rodar, por exemplo: export DISCORD_TOKEN="seu_token"')
         sys.exit(1)
+    if HORDE_API_KEY == "0000000000":
+        log.info("AI_HORDE_API_KEY não definida; usando chave anônima pública do AI Horde.")
 
     os.makedirs(BIBLIOTECA_DIR, exist_ok=True)
     try:
